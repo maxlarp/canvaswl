@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -61,6 +62,7 @@ enum canvas_cursor_mode {
     CANVAS_CURSOR_MOVE,
     CANVAS_CURSOR_RESIZE,
     CANVAS_CURSOR_CAMERA,
+    CANVAS_CURSOR_DRAW, /* Plan-9-style: drag a line, release spawns command */
 };
 
 struct window_size_entry {
@@ -156,6 +158,21 @@ struct canvas_server {
 
     struct canvas_toplevel *focused_toplevel;
 
+    // No layout mode: windows are positioned ONCE (compact spot on first
+    // map, or the compact rectangle arrangement via tile_once) and never
+    // moved/resized by the compositor afterwards. Sizes are the client's.
+    uint64_t next_map_seq; // stable first-map order (focus does not reshuffle)
+    // One-shot placement queued by a drawn line: consumed by the next
+    // toplevel to map (the terminal the draw spawned). w/h <= 0 = "no
+    // size suggestion on that axis".
+    bool has_pending_placement;
+    int pending_x, pending_y, pending_w, pending_h;
+    // Draw-a-line predicted-rectangle preview: 4 edge rects in draw_tree
+    // (topmost in the scene), resized live to the predicted window box.
+    struct wlr_scene_tree *draw_tree;
+    struct wlr_scene_rect *draw_edges[4]; // top, bottom, left, right
+    double draw_bbox_min_x, draw_bbox_min_y, draw_bbox_max_x, draw_bbox_max_y;
+
     // frame-driven smooth pan animation (replaces X11 blocking usleep loop
     struct {
         bool active;
@@ -190,6 +207,7 @@ struct canvas_output {
     struct wl_list link;
     struct canvas_server *server;
     struct wlr_output *wlr_output;
+    bool primary; // first output: used for one-shot placement / centering
     struct wl_listener frame;
     struct wl_listener request_state;
     struct wl_listener destroy;
@@ -206,7 +224,9 @@ struct canvas_toplevel {
     int x, y;       // layout coords of scene_tree (outer frame incl. border)
     int width, height; // geometry (client content) size
     bool mapped;
-    bool placed; // true once first-map view-centered placement ran
+    bool placed; // true once first-map one-shot placement ran
+    // Stable first-map order: assigned on first map, survives focus/stacking.
+    uint64_t map_seq;
     struct wl_listener map;
     struct wl_listener unmap;
     struct wl_listener commit;
@@ -791,7 +811,9 @@ static void remember_toplevel_size(struct canvas_server *server,
     if (toplevel->width <= 0 || toplevel->height <= 0) {
         return;
     }
-    size_memory_store(server, app_id, toplevel->width, toplevel->height);
+    int w = toplevel->width;
+    int h = toplevel->height;
+    size_memory_store(server, app_id, w, h);
 }
 
 
@@ -1076,6 +1098,348 @@ static void animation_step(struct canvas_server *server) {
     }
 }
 
+// one-shot tile placement: positions only, sizes are never touched
+//
+// There is no tiling mode and no ongoing layout management. A window gets
+// positioned exactly once when it first maps (into whatever spot keeps
+// the total footprint smallest), and tile_once re-positions all current
+// windows exactly once into the most compact rectangle found. Opening,
+// closing or resizing a window, a bar appearing, or an output changing
+// never moves any other window. Windows stay freely movable/resizable and
+// the camera pan keeps working, because placement is a one-time nudge,
+// not a mode.
+
+static int map_seq_compare(const void *pa, const void *pb) {
+    struct canvas_toplevel *a = *(struct canvas_toplevel * const *)pa;
+    struct canvas_toplevel *b = *(struct canvas_toplevel * const *)pb;
+    if (a->map_seq < b->map_seq) {
+        return -1;
+    }
+    if (a->map_seq > b->map_seq) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Mapped windows in stable first-map order (focusing does NOT reshuffle
+ * them). Caller frees *out. */
+static int collect_windows_in_map_order(struct canvas_server *server,
+        struct canvas_toplevel ***out) {
+    *out = NULL;
+    int total = managed_toplevel_count(server);
+    if (total <= 0) {
+        return 0;
+    }
+    struct canvas_toplevel **arr = malloc((size_t)total * sizeof(*arr));
+    if (!arr) {
+        return 0;
+    }
+    int n = 0;
+    struct canvas_toplevel *t;
+    wl_list_for_each(t, &server->toplevels, link) {
+        if (n < total && t->mapped) {
+            arr[n++] = t;
+        }
+    }
+    qsort(arr, (size_t)n, sizeof(*arr), map_seq_compare);
+    *out = arr;
+    return n;
+}
+
+/* Defined in the layer-shell section below: fills *usable with the primary
+ * output area minus exclusive zones of panels/bars (waybar, swaybar, ...).
+ * Launchers (rofi/wofi/fuzzel/...) never reserve space. */
+static void compute_usable_area(struct canvas_server *server,
+        struct wlr_box *usable);
+
+static int tile_gap(struct canvas_server *server) {
+    int gap = server->config.tile_gaps;
+    return gap < 0 ? 0 : gap;
+}
+
+static void window_outer_size(struct canvas_server *server,
+        struct canvas_toplevel *t, int *out_w, int *out_h) {
+    int bw = server->config.window_border_width;
+    int w = t->width > 0 ? t->width : server->config.default_window_width;
+    int h = t->height > 0 ? t->height : server->config.default_window_height;
+    *out_w = w + 2 * bw;
+    *out_h = h + 2 * bw;
+}
+
+/* View area placements try to fit into: usable output area inset by the
+ * gap (+ configured window offset). */
+static void usable_inner_rect(struct canvas_server *server,
+        int *x, int *y, int *right, int *bottom) {
+    struct wlr_box usable;
+    compute_usable_area(server, &usable);
+    int gap = tile_gap(server);
+    *x = usable.x + gap + server->config.default_window_x;
+    *y = usable.y + gap + server->config.default_window_y;
+    *right = usable.x + usable.width - gap;
+    *bottom = usable.y + usable.height - gap;
+    if (*right < *x) {
+        *right = *x;
+    }
+    if (*bottom < *y) {
+        *bottom = *y;
+    }
+}
+
+/* Area of the box outside [ix,ir) x [iy,ib): how much of it would land
+ * off-view. Zero means the whole box fits the view. */
+static long long rect_overflow_area(long long min_x, long long min_y,
+        long long max_x, long long max_y,
+        long long ix, long long iy, long long ir, long long ib) {
+    long long w = max_x - min_x;
+    long long h = max_y - min_y;
+    if (w < 0) {
+        w = 0;
+    }
+    if (h < 0) {
+        h = 0;
+    }
+    long long area = w * h;
+    long long cx1 = min_x > ix ? min_x : ix;
+    long long cy1 = min_y > iy ? min_y : iy;
+    long long cx2 = max_x < ir ? max_x : ir;
+    long long cy2 = max_y < ib ? max_y : ib;
+    if (cx2 <= cx1 || cy2 <= cy1) {
+        return area;
+    }
+    return area - (cx2 - cx1) * (cy2 - cy1);
+}
+
+/* Arrange every mapped window into the most compact rectangle we can
+ * find, positions only (sizes are kept). For each candidate column
+ * count 1..n we shelf-pack in first-map order (rows of that many
+ * windows, row height = tallest in the row) and score the resulting
+ * bounding box: first by area falling outside the view (a layout that
+ * fits the view always wins), then by total area W*H (the rectangle
+ * we are trying to fill as tightly as possible, instead of one long
+ * row), then by closeness of the box's aspect to the view's. The best
+ * column count is then placed for real, anchored at the view's
+ * top-left. Windows larger than the view simply overflow; the canvas
+ * is infinite and the camera can pan to them. */
+static void tile_place_all_once(struct canvas_server *server) {
+    struct canvas_toplevel **order = NULL;
+    int n = collect_windows_in_map_order(server, &order);
+    if (n <= 0) {
+        free(order);
+        return;
+    }
+    int gap = tile_gap(server);
+    int origin_x, origin_y, right, bottom;
+    usable_inner_rect(server, &origin_x, &origin_y, &right, &bottom);
+    long long inner_w = (long long)right - origin_x;
+    long long inner_h = (long long)bottom - origin_y;
+
+    int best_cols = 1;
+    long long best_overflow = -1, best_area = -1;
+    double best_aspect = 0.0;
+    for (int cols = 1; cols <= n; cols++) {
+        int row_w = 0, row_h = 0, max_w = 0, y = 0, col = 0;
+        for (int i = 0; i < n; i++) {
+            struct canvas_toplevel *t = order[i];
+            if (find_managed_client_index(server, t) < 0) {
+                continue;
+            }
+            int ow, oh;
+            window_outer_size(server, t, &ow, &oh);
+            if (col == cols) {
+                if (row_w > max_w) {
+                    max_w = row_w;
+                }
+                y += row_h + gap;
+                row_w = 0;
+                row_h = 0;
+                col = 0;
+            }
+            if (col > 0) {
+                row_w += gap;
+            }
+            row_w += ow;
+            if (oh > row_h) {
+                row_h = oh;
+            }
+            col++;
+        }
+        if (row_w > max_w) {
+            max_w = row_w;
+        }
+        int total_h = y + row_h;
+        long long area = (long long)max_w * total_h;
+        long long vis_w = (long long)max_w < inner_w ? (long long)max_w : inner_w;
+        long long vis_h = (long long)total_h < inner_h ? (long long)total_h : inner_h;
+        long long overflow = area - vis_w * vis_h;
+        double aspect = 0.0;
+        if (inner_w > 0 && inner_h > 0 && max_w > 0 && total_h > 0) {
+            aspect = fabs(log(((double)max_w / (double)total_h) /
+                ((double)inner_w / (double)inner_h)));
+        }
+        bool better = best_overflow < 0 ||
+            overflow < best_overflow ||
+            (overflow == best_overflow &&
+                (area < best_area ||
+                    (area == best_area && aspect < best_aspect - 1e-9)));
+        if (better) {
+            best_cols = cols;
+            best_overflow = overflow;
+            best_area = area;
+            best_aspect = aspect;
+        }
+    }
+
+    int x = origin_x, y = origin_y, row_h = 0, col = 0;
+    for (int i = 0; i < n; i++) {
+        struct canvas_toplevel *t = order[i];
+        if (find_managed_client_index(server, t) < 0) {
+            continue;
+        }
+        int ow, oh;
+        window_outer_size(server, t, &ow, &oh);
+        if (col == best_cols) {
+            x = origin_x;
+            y += row_h + gap;
+            row_h = 0;
+            col = 0;
+        }
+        t->x = x;
+        t->y = y;
+        wlr_scene_node_set_position(&t->scene_tree->node, x, y);
+        x += ow + gap;
+        if (oh > row_h) {
+            row_h = oh;
+        }
+        col++;
+    }
+    free(order);
+}
+
+/* Position a brand-new window exactly once, on first map, without
+ * moving any existing window: try the view origin plus the spot right
+ * of and below every existing window, and keep the spot whose
+ * resulting total footprint (existing windows + this one) is best:
+ * fewest overlaps, then least area outside the view, then smallest
+ * bounding-box area W*H, then closest to the origin. Size is left
+ * alone; the queued draw-a-line box, if any, still wins outright. */
+static void place_new_toplevel_on_map(struct canvas_server *server,
+        struct canvas_toplevel *toplevel) {
+    if (server->has_pending_placement) {
+        toplevel->x = server->pending_x;
+        toplevel->y = server->pending_y;
+        wlr_scene_node_set_position(&toplevel->scene_tree->node,
+            toplevel->x, toplevel->y);
+        server->has_pending_placement = false;
+        return;
+    }
+    int gap = tile_gap(server);
+    int origin_x, origin_y, right, bottom;
+    usable_inner_rect(server, &origin_x, &origin_y, &right, &bottom);
+    int ow, oh;
+    window_outer_size(server, toplevel, &ow, &oh);
+
+    /* Bounding box of everything already placed. */
+    bool have_existing = false;
+    long long emin_x = 0, emin_y = 0, emax_x = 0, emax_y = 0;
+    struct canvas_toplevel *e;
+    wl_list_for_each(e, &server->toplevels, link) {
+        int ew, eh;
+        window_outer_size(server, e, &ew, &eh);
+        long long x1 = e->x, y1 = e->y;
+        long long x2 = x1 + ew, y2 = y1 + eh;
+        if (!have_existing) {
+            emin_x = x1;
+            emin_y = y1;
+            emax_x = x2;
+            emax_y = y2;
+            have_existing = true;
+        } else {
+            if (x1 < emin_x) emin_x = x1;
+            if (y1 < emin_y) emin_y = y1;
+            if (x2 > emax_x) emax_x = x2;
+            if (y2 > emax_y) emax_y = y2;
+        }
+    }
+
+    int total = managed_toplevel_count(server);
+    int ncand = 1 + 2 * total;
+    int *cand_x = malloc((size_t)ncand * sizeof(int));
+    int *cand_y = malloc((size_t)ncand * sizeof(int));
+    if (!cand_x || !cand_y) {
+        free(cand_x);
+        free(cand_y);
+        toplevel->x = origin_x;
+        toplevel->y = origin_y;
+        wlr_scene_node_set_position(&toplevel->scene_tree->node,
+            toplevel->x, toplevel->y);
+        return;
+    }
+    int nc = 0;
+    cand_x[nc] = origin_x;
+    cand_y[nc] = origin_y;
+    nc++;
+    wl_list_for_each(e, &server->toplevels, link) {
+        int ew, eh;
+        window_outer_size(server, e, &ew, &eh);
+        cand_x[nc] = e->x + ew + gap;
+        cand_y[nc] = e->y;
+        nc++;
+        cand_x[nc] = e->x;
+        cand_y[nc] = e->y + eh + gap;
+        nc++;
+    }
+
+    int best_x = origin_x, best_y = origin_y;
+    int best_overlaps = 0;
+    long long best_overflow = -1, best_area = -1, best_dist = -1;
+    for (int i = 0; i < nc; i++) {
+        int cx = cand_x[i], cy = cand_y[i];
+        int overlaps = 0;
+        wl_list_for_each(e, &server->toplevels, link) {
+            int ew, eh;
+            window_outer_size(server, e, &ew, &eh);
+            if (cx < e->x + ew + gap && e->x < cx + ow + gap &&
+                    cy < e->y + eh + gap && e->y < cy + oh + gap) {
+                overlaps++;
+            }
+        }
+        long long min_x = cx, min_y = cy;
+        long long max_x = (long long)cx + ow, max_y = (long long)cy + oh;
+        if (have_existing) {
+            if (emin_x < min_x) min_x = emin_x;
+            if (emin_y < min_y) min_y = emin_y;
+            if (emax_x > max_x) max_x = emax_x;
+            if (emax_y > max_y) max_y = emax_y;
+        }
+        long long area = (max_x - min_x) * (max_y - min_y);
+        long long overflow = rect_overflow_area(min_x, min_y, max_x, max_y,
+            origin_x, origin_y, right, bottom);
+        long long dx = (long long)cx - origin_x;
+        long long dy = (long long)cy - origin_y;
+        long long dist = dx * dx + dy * dy;
+        bool better = best_overflow < 0 ||
+            overlaps < best_overlaps ||
+            (overlaps == best_overlaps &&
+                (overflow < best_overflow ||
+                    (overflow == best_overflow &&
+                        (area < best_area ||
+                            (area == best_area && dist < best_dist)))));
+        if (better) {
+            best_x = cx;
+            best_y = cy;
+            best_overlaps = overlaps;
+            best_overflow = overflow;
+            best_area = area;
+            best_dist = dist;
+        }
+    }
+    free(cand_x);
+    free(cand_y);
+    toplevel->x = best_x;
+    toplevel->y = best_y;
+    wlr_scene_node_set_position(&toplevel->scene_tree->node, best_x, best_y);
+}
+
 /* Shortcut entry point: pick next/previous window per configured order mode,
  * then smoothly pan the camera so it ends up centered. */
 static void focus_camera_on_next_window_in_configured_order(
@@ -1223,6 +1587,8 @@ static int handle_configured_key_press(struct canvas_server *server,
             focus_camera_on_next_window_in_configured_order(server, 0);
         } else if (b->action_type == action_reload_config) {
             return 3;
+        } else if (b->action_type == action_tile_once) {
+            tile_place_all_once(server);
         }
         return 1; // first match wins
     }
@@ -1274,7 +1640,145 @@ static struct canvas_toplevel *desktop_toplevel_at(struct canvas_server *server,
     return NULL;
 }
 
+/* Plan-9-style draw-a-line (for fun): hold main_mod + btn_draw, drag a
+ * line anywhere, release and the [draw] command (a terminal by default)
+ * appears where you drew, sized from the line's bounding box on any axis
+ * the line actually travelled. While dragging you see the predicted
+ * rectangle (4 edges in draw_tree) rather than the stroke itself: the
+ * box the spawned window will occupy, with the default window size
+ * standing in on an axis the line barely travelled. A drag shorter than
+ * draw_min_length on both axes is just a click and spawns nothing. */
+
+static void draw_clear_stroke(struct canvas_server *server) {
+    for (int i = 0; i < 4; i++) {
+        if (server->draw_edges[i]) {
+            wlr_scene_node_destroy(&server->draw_edges[i]->node);
+            server->draw_edges[i] = NULL;
+        }
+    }
+}
+
+static void draw_track_point(struct canvas_server *server, double x, double y) {
+    if (x < server->draw_bbox_min_x) server->draw_bbox_min_x = x;
+    if (x > server->draw_bbox_max_x) server->draw_bbox_max_x = x;
+    if (y < server->draw_bbox_min_y) server->draw_bbox_min_y = y;
+    if (y > server->draw_bbox_max_y) server->draw_bbox_max_y = y;
+}
+
+static int draw_min_length(struct canvas_server *server) {
+    int min_length = server->config.draw_min_length;
+    return min_length < 0 ? 0 : min_length;
+}
+
+/* The box release would spawn into, as an outer frame (incl. borders).
+ * *will_spawn is false while the drag is still shorter than min_length
+ * on both axes; the box is then just the raw drag bounding box. When it
+ * will spawn, an axis the line barely travelled previews at the default
+ * window size (the axis gets no size suggestion on release, so the
+ * client / remembered size decides for real -- this is the prediction). */
+static void draw_predicted_box(struct canvas_server *server,
+        int *out_x, int *out_y, int *out_w, int *out_h, bool *will_spawn) {
+    double bw = server->draw_bbox_max_x - server->draw_bbox_min_x;
+    double bh = server->draw_bbox_max_y - server->draw_bbox_min_y;
+    int min_length = draw_min_length(server);
+    bool will = bw >= (double)min_length || bh >= (double)min_length;
+    double cw = will ? (bw >= (double)min_length ? bw
+            : (double)server->config.default_window_width) : bw;
+    double ch = will ? (bh >= (double)min_length ? bh
+            : (double)server->config.default_window_height) : bh;
+    int border = server->config.window_border_width;
+    *out_x = (int)server->draw_bbox_min_x;
+    *out_y = (int)server->draw_bbox_min_y;
+    *out_w = (int)cw + 2 * border;
+    *out_h = (int)ch + 2 * border;
+    if (will_spawn) {
+        *will_spawn = will;
+    }
+}
+
+/* Resize/move the 4 preview edges onto the predicted box. */
+static void draw_update_preview(struct canvas_server *server) {
+    int x, y, w, h;
+    draw_predicted_box(server, &x, &y, &w, &h, NULL);
+    int th = server->config.draw_thickness;
+    if (th < 1) {
+        th = 1;
+    }
+    if (w < th) {
+        w = th;
+    }
+    if (h < th) {
+        h = th;
+    }
+    float color[4];
+    hex_to_rgba(server->config.draw_color, color);
+    for (int i = 0; i < 4; i++) {
+        if (!server->draw_edges[i]) {
+            server->draw_edges[i] = wlr_scene_rect_create(
+                server->draw_tree, th, th, color);
+        }
+    }
+    // top, bottom, left, right
+    if (server->draw_edges[0]) {
+        wlr_scene_rect_set_size(server->draw_edges[0], w, th);
+        wlr_scene_node_set_position(&server->draw_edges[0]->node, x, y);
+    }
+    if (server->draw_edges[1]) {
+        wlr_scene_rect_set_size(server->draw_edges[1], w, th);
+        wlr_scene_node_set_position(&server->draw_edges[1]->node, x, y + h - th);
+    }
+    if (server->draw_edges[2]) {
+        wlr_scene_rect_set_size(server->draw_edges[2], th, h);
+        wlr_scene_node_set_position(&server->draw_edges[2]->node, x, y);
+    }
+    if (server->draw_edges[3]) {
+        wlr_scene_rect_set_size(server->draw_edges[3], th, h);
+        wlr_scene_node_set_position(&server->draw_edges[3]->node, x + w - th, y);
+    }
+}
+
+static void begin_interactive_draw(struct canvas_server *server) {
+    server->grabbed_toplevel = NULL;
+    server->cursor_mode = CANVAS_CURSOR_DRAW;
+    draw_clear_stroke(server);
+    server->draw_bbox_min_x = server->draw_bbox_max_x = server->cursor->x;
+    server->draw_bbox_min_y = server->draw_bbox_max_y = server->cursor->y;
+    draw_update_preview(server);
+}
+
+static void process_cursor_draw(struct canvas_server *server) {
+    draw_track_point(server, server->cursor->x, server->cursor->y);
+    draw_update_preview(server);
+}
+
+/* Release landed: queue the drawn box as the next window's one-shot
+ * placement and spawn. An axis the line barely travelled gets no size
+ * suggestion (<= 0), so e.g. a horizontal line spawns a normal-height
+ * terminal at the line's left end. */
+static void finish_interactive_draw(struct canvas_server *server) {
+    int bx, by, bw_outer, bh_outer;
+    bool will_spawn = false;
+    draw_predicted_box(server, &bx, &by, &bw_outer, &bh_outer, &will_spawn);
+    (void)bw_outer;
+    (void)bh_outer;
+    if (will_spawn) {
+        int min_length = draw_min_length(server);
+        double bw = server->draw_bbox_max_x - server->draw_bbox_min_x;
+        double bh = server->draw_bbox_max_y - server->draw_bbox_min_y;
+        server->has_pending_placement = true;
+        server->pending_x = (int)server->draw_bbox_min_x;
+        server->pending_y = (int)server->draw_bbox_min_y;
+        server->pending_w = bw >= (double)min_length ? (int)bw : 0;
+        server->pending_h = bh >= (double)min_length ? (int)bh : 0;
+        run_configured_shell_command(server->config.draw_command);
+    }
+    draw_clear_stroke(server);
+}
+
 static void reset_cursor_mode(struct canvas_server *server) {
+    if (server->cursor_mode == CANVAS_CURSOR_DRAW) {
+        draw_clear_stroke(server); // cancelled draw (e.g. modifier let go)
+    }
     server->cursor_mode = CANVAS_CURSOR_PASSTHROUGH;
     server->grabbed_toplevel = NULL;
 }
@@ -1412,6 +1916,9 @@ static void process_cursor_motion(struct canvas_server *server, uint32_t time) {
         return;
     } else if (server->cursor_mode == CANVAS_CURSOR_CAMERA) {
         process_cursor_camera(server);
+        return;
+    } else if (server->cursor_mode == CANVAS_CURSOR_DRAW) {
+        process_cursor_draw(server);
         return;
     }
 
@@ -1560,6 +2067,154 @@ static void arrange_all_layers(struct canvas_server *server) {
     (void)any_output;
 }
 
+/* Launchers (rofi/wofi/fuzzel/tofi/bemenu/walker) are temporary overlays:
+ * placements must never reserve space for them or treat them like panels. */
+static bool layer_is_launcher_namespace(const char *ns) {
+    if (!ns || !ns[0]) {
+        return false;
+    }
+    static const char *const names[] = {
+        "rofi", "wofi", "fuzzel", "tofi", "bemenu", "walker",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        size_t len = strlen(names[i]);
+        if (strncasecmp(ns, names[i], len) == 0 &&
+                (ns[len] == '\0' || strchr(" -_:./", ns[len]) != NULL)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Area one-shot placements may occupy: the primary output minus the
+ * exclusive zones of mapped panels/bars (waybar, swaybar, ...), carved
+ * edge by edge in layer order like arrange_layers does. Surfaces without
+ * an exclusive zone (wallpaper, launchers, notifications) reserve
+ * nothing. The carve is the larger of the client's exclusive_zone and
+ * the surface's actual extent from its anchored edge (margin + size), so
+ * misreported zones still keep placements clear of the visible bar.
+ * Consulted only at placement time; bars appearing later never move
+ * already-placed windows. */
+static void compute_usable_area(struct canvas_server *server,
+        struct wlr_box *usable) {
+    struct wlr_output *primary = NULL;
+    struct canvas_output *o;
+    wl_list_for_each(o, &server->outputs, link) {
+        if (o->primary) {
+            primary = o->wlr_output;
+            break;
+        }
+    }
+    layer_output_box(server, primary, usable);
+    if (!server->config.tile_respect_exclusive_zones) {
+        return;
+    }
+    for (int layer_idx = 0; layer_idx < 4; layer_idx++) {
+        struct canvas_layer_surface *l;
+        wl_list_for_each(l, &server->layer_surfaces, link) {
+            if (l->output != primary || !l->mapped) {
+                continue;
+            }
+            if ((int)l->layer_surface->current.layer != layer_idx) {
+                continue;
+            }
+            struct wlr_layer_surface_v1 *s = l->layer_surface;
+            if (s->current.exclusive_zone <= 0 ||
+                    layer_is_launcher_namespace(s->namespace)) {
+                continue;
+            }
+            enum wlr_edges edge =
+                wlr_layer_surface_v1_get_exclusive_edge(s);
+            if (edge == WLR_EDGE_NONE) {
+                continue;
+            }
+            int zone = s->current.exclusive_zone;
+            int extent = 0;
+            int carve = zone;
+            switch (edge) {
+            case WLR_EDGE_TOP:
+                if (s->current.anchor &
+                        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) {
+                    extent = (int)s->current.margin.top +
+                        (int)s->current.actual_height;
+                }
+                if (extent > carve) {
+                    carve = extent;
+                }
+                if (carve > usable->height - 1) {
+                    carve = usable->height - 1;
+                }
+                if (carve < 0) {
+                    carve = 0;
+                }
+                usable->y += carve;
+                usable->height -= carve;
+                break;
+            case WLR_EDGE_BOTTOM:
+                if (s->current.anchor &
+                        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) {
+                    extent = (int)s->current.margin.bottom +
+                        (int)s->current.actual_height;
+                }
+                if (extent > carve) {
+                    carve = extent;
+                }
+                if (carve > usable->height - 1) {
+                    carve = usable->height - 1;
+                }
+                if (carve < 0) {
+                    carve = 0;
+                }
+                usable->height -= carve;
+                break;
+            case WLR_EDGE_LEFT:
+                if (s->current.anchor &
+                        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT) {
+                    extent = (int)s->current.margin.left +
+                        (int)s->current.actual_width;
+                }
+                if (extent > carve) {
+                    carve = extent;
+                }
+                if (carve > usable->width - 1) {
+                    carve = usable->width - 1;
+                }
+                if (carve < 0) {
+                    carve = 0;
+                }
+                usable->x += carve;
+                usable->width -= carve;
+                break;
+            case WLR_EDGE_RIGHT:
+                if (s->current.anchor &
+                        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT) {
+                    extent = (int)s->current.margin.right +
+                        (int)s->current.actual_width;
+                }
+                if (extent > carve) {
+                    carve = extent;
+                }
+                if (carve > usable->width - 1) {
+                    carve = usable->width - 1;
+                }
+                if (carve < 0) {
+                    carve = 0;
+                }
+                usable->width -= carve;
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    if (usable->width < 1) {
+        usable->width = 1;
+    }
+    if (usable->height < 1) {
+        usable->height = 1;
+    }
+}
+
 static void layer_map(struct wl_listener *listener, void *data) {
     struct canvas_layer_surface *layer = wl_container_of(listener, layer, map);
     (void)data;
@@ -1601,6 +2256,7 @@ static void layer_commit(struct wl_listener *listener, void *data) {
             (committed & (WLR_LAYER_SURFACE_V1_STATE_LAYER |
                 WLR_LAYER_SURFACE_V1_STATE_ANCHOR |
                 WLR_LAYER_SURFACE_V1_STATE_EXCLUSIVE_ZONE |
+                WLR_LAYER_SURFACE_V1_STATE_EXCLUSIVE_EDGE |
                 WLR_LAYER_SURFACE_V1_STATE_MARGIN |
                 WLR_LAYER_SURFACE_V1_STATE_DESIRED_SIZE |
                 WLR_LAYER_SURFACE_V1_STATE_KEYBOARD_INTERACTIVITY))) {
@@ -1633,8 +2289,16 @@ static void layer_new_popup(struct wl_listener *listener, void *data) {
         return;
     }
     popup->xdg_popup = xdg_popup;
-    xdg_popup->base->data =
+    struct wlr_scene_tree *popup_tree =
         wlr_scene_xdg_surface_create(layer->scene_layer->tree, xdg_popup->base);
+    xdg_popup->base->data = popup_tree;
+    /* Popups draw above their bar; raise the bar itself within its layer so
+     * a waybar menu/tooltip is never buried under another top-layer surface
+     * (top/overlay layer popups also sit above all windows). */
+    wlr_scene_node_raise_to_top(&layer->scene_layer->tree->node);
+    if (popup_tree) {
+        wlr_scene_node_raise_to_top(&popup_tree->node);
+    }
     popup->commit.notify = xdg_popup_commit;
     wl_signal_add(&xdg_popup->base->surface->events.commit, &popup->commit);
     popup->destroy.notify = xdg_popup_destroy;
@@ -1721,6 +2385,9 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
         if (server->gesture_button != 0 &&
                 event->button == server->gesture_button) {
             server->gesture_button = 0;
+            if (server->cursor_mode == CANVAS_CURSOR_DRAW) {
+                finish_interactive_draw(server); // line drawn: spawn it
+            }
             reset_cursor_mode(server);
             return;
         }
@@ -1757,8 +2424,15 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 
     /* Compositor gestures swallow the press so the client never sees it:
      * Meta+right pans the camera instead of right-clicking the window,
-     * Meta+left moves instead of left-clicking, Alt+right resizes. */
-    if (event->button == server->config.mouse_button_move && main_held && toplevel) {
+     * Meta+left moves instead of left-clicking, Alt+right resizes,
+     * Meta+middle draws a line instead of middle-clicking. */
+    if (server->config.draw_enabled &&
+            event->button == server->config.mouse_button_draw && main_held) {
+        // Plan-9-style chord: works anywhere, window or empty desktop.
+        server->gesture_button = event->button;
+        begin_interactive_draw(server);
+        return;
+    } else if (event->button == server->config.mouse_button_move && main_held && toplevel) {
         server->gesture_button = event->button;
         begin_interactive_move(server, toplevel);
         return;
@@ -1824,6 +2498,8 @@ static void run_gesture_action(struct canvas_server *server,
         focus_camera_on_next_window_in_configured_order(server, 0);
     } else if (b->action_type == action_reload_config) {
         server_reload_config(server);
+    } else if (b->action_type == action_tile_once) {
+        tile_place_all_once(server);
     }
 }
 
@@ -2080,9 +2756,8 @@ static void output_frame(struct wl_listener *listener, void *data) {
     clock_gettime(CLOCK_MONOTONIC, &now);
     wlr_scene_output_send_frame_done(scene_output, &now);
     if (output->server->anim.active) {
-        /* Keep frames coming until the pan finishes; otherwise the
-         * animation stalls mid-flight once the one kicked frame is
-         * consumed and again waits on unrelated damage. */
+        /* Keep frames coming until the animation finishes; otherwise it
+         * stalls mid-flight once the one kicked frame is consumed. */
         wlr_output_schedule_frame(output->wlr_output);
     }
 }
@@ -2091,6 +2766,16 @@ static void output_request_state(struct wl_listener *listener, void *data) {
     struct canvas_output *output = wl_container_of(listener, output, request_state);
     const struct wlr_output_event_request_state *event = data;
     wlr_output_commit_state(output->wlr_output, event->state);
+    if (output->primary && output->wlr_output->width > 0 &&
+            output->wlr_output->height > 0) {
+        struct canvas_server *server = output->server;
+        if (server->output_width != output->wlr_output->width ||
+                server->output_height != output->wlr_output->height) {
+            server->output_width = output->wlr_output->width;
+            server->output_height = output->wlr_output->height;
+            // No retile on resize: placement was one-shot, windows stay put.
+        }
+    }
 }
 
 static void output_destroy(struct wl_listener *listener, void *data) {
@@ -2136,6 +2821,7 @@ static void server_new_output(struct wl_listener *listener, void *data) {
     }
     output->wlr_output = wlr_output;
     output->server = server;
+    output->primary = wl_list_empty(&server->outputs);
     output->frame.notify = output_frame;
     wl_signal_add(&wlr_output->events.frame, &output->frame);
     output->request_state.notify = output_request_state;
@@ -2166,47 +2852,45 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 // wlroots listeners: xdg-shell
 
 
-/* New windows appear with their center exactly on the center of the
- * currently visible view (the output viewport 0..W, 0..H), not at the
- * absolute canvas origin and not at the accumulated camera offset where
- * old windows may have been panned to. Runs once on first map so the real
- * client size (known after the initial commit) is used for centering.
- * Remaps keep their existing position. */
-static void place_new_toplevel_in_view(struct canvas_server *server,
-        struct canvas_toplevel *toplevel) {
-    int out_w = server->output_width > 0 ? server->output_width : 1920;
-    int out_h = server->output_height > 0 ? server->output_height : 1080;
-    int w = toplevel->width > 0 ? toplevel->width : server->config.default_window_width;
-    int h = toplevel->height > 0 ? toplevel->height : server->config.default_window_height;
-    int bw = server->config.window_border_width;
-    int outer_w = w + 2 * bw;
-    int outer_h = h + 2 * bw;
-    // Center of window lands on center of output (+ configured offset).
-    toplevel->x = (out_w - outer_w) / 2 + server->config.default_window_x;
-    toplevel->y = (out_h - outer_h) / 2 + server->config.default_window_y;
-    wlr_scene_node_set_position(&toplevel->scene_tree->node,
-        toplevel->x, toplevel->y);
-}
-
 static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
     struct canvas_toplevel *toplevel = wl_container_of(listener, toplevel, map);
     (void)data;
     struct canvas_server *server = toplevel->server;
     toplevel->mapped = true;
+    if (toplevel->map_seq == 0) {
+        toplevel->map_seq = ++server->next_map_seq;
+    }
     if (!toplevel->placed) {
         toplevel->placed = true;
-        /* Late restore: if app_id arrived after the initial commit (so the
-         * commit hook couldn't apply the remembered size), apply it now and
-         * center on the remembered size. Clients that honor the configure
-         * land exactly centered; ones that don't stay centered on whatever
-         * size they actually committed. */
+        /* Late size restore: if app_id (or a drawn-line box) arrived after
+         * the initial commit, apply the size now so the one-shot placement
+         * below shelves the window at its real size. A drawn box beats the
+         * remembered size. Clients that honor the configure land exactly
+         * right; ones that don't keep whatever size they committed. */
         {
-            const char *app_id = toplevel->xdg_toplevel->app_id;
-            int rw = 0, rh = 0;
-            if (app_id && app_id[0] &&
-                    size_memory_lookup(server, app_id, &rw, &rh) == 0 &&
-                    rw > 0 && rh > 0 &&
-                    (rw != toplevel->width || rh != toplevel->height)) {
+            int rw = toplevel->width, rh = toplevel->height;
+            bool resize = false;
+            if (server->has_pending_placement &&
+                    (server->pending_w > 0 || server->pending_h > 0)) {
+                if (server->pending_w > 0) {
+                    rw = server->pending_w;
+                }
+                if (server->pending_h > 0) {
+                    rh = server->pending_h;
+                }
+                resize = true;
+            } else {
+                const char *app_id = toplevel->xdg_toplevel->app_id;
+                int mw = 0, mh = 0;
+                if (app_id && app_id[0] &&
+                        size_memory_lookup(server, app_id, &mw, &mh) == 0 &&
+                        mw > 0 && mh > 0) {
+                    rw = mw;
+                    rh = mh;
+                    resize = true;
+                }
+            }
+            if (resize && (rw != toplevel->width || rh != toplevel->height)) {
                 if (rw < server->config.minimum_window_width) {
                     rw = server->config.minimum_window_width;
                 }
@@ -2219,7 +2903,8 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
                 toplevel_update_borders(toplevel, false);
             }
         }
-        place_new_toplevel_in_view(server, toplevel);
+        /* Positioned exactly once, here. Nothing moves it again. */
+        place_new_toplevel_on_map(server, toplevel);
     }
     wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
     wl_list_insert(&server->toplevels, &toplevel->link);
@@ -2239,18 +2924,31 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
     wl_list_remove(&toplevel->link);
     wl_list_init(&toplevel->link);
     forget_toplevel(server, toplevel);
+    // No retile: remaining windows keep the spots they were placed in.
 }
 
 static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
     struct canvas_toplevel *toplevel = wl_container_of(listener, toplevel, commit);
     (void)data;
     if (toplevel->xdg_toplevel->base->initial_commit) {
-        /* Restore the last closed size for this app_id so the user doesn't
-         * have to resize every launch. Clients without a remembered size
-         * (or without an app_id) pick their own size as before. */
+        /* A drawn-line box wins, then the last closed size for this app_id
+         * so the user doesn't have to resize every launch. Clients without
+         * either pick their own size as before. */
         int rw = 0, rh = 0;
         const char *app_id = toplevel->xdg_toplevel->app_id;
-        if (app_id && app_id[0] &&
+        struct canvas_server *server = toplevel->server;
+        if (server->has_pending_placement &&
+                (server->pending_w > 0 || server->pending_h > 0)) {
+            rw = server->pending_w > 0 ? server->pending_w : toplevel->width;
+            rh = server->pending_h > 0 ? server->pending_h : toplevel->height;
+            if (rw < server->config.minimum_window_width) {
+                rw = server->config.minimum_window_width;
+            }
+            if (rh < server->config.minimum_window_height) {
+                rh = server->config.minimum_window_height;
+            }
+            wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, rw, rh);
+        } else if (app_id && app_id[0] &&
                 size_memory_lookup(toplevel->server, app_id, &rw, &rh) == 0 &&
                 rw > 0 && rh > 0) {
             if (rw < toplevel->server->config.minimum_window_width) {
@@ -2293,6 +2991,7 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&toplevel->request_resize.link);
     wl_list_remove(&toplevel->request_maximize.link);
     wl_list_remove(&toplevel->request_fullscreen.link);
+    // No retile: remaining windows keep the spots they were placed in.
     free(toplevel);
 }
 
@@ -2336,7 +3035,8 @@ static void xdg_toplevel_request_maximize(struct wl_listener *listener, void *da
     struct canvas_toplevel *toplevel =
         wl_container_of(listener, toplevel, request_maximize);
     (void)data;
-    // No maximization in canvas (infinite canvas, no tiles) - ack configure.
+    // No per-window maximize: windows are free-floating with their own
+    // sizes. Just ack the configure.
     if (toplevel->xdg_toplevel->base->initialized) {
         wlr_xdg_surface_schedule_configure(toplevel->xdg_toplevel->base);
     }
@@ -2366,8 +3066,8 @@ static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
     toplevel->placed = false;
 
     /* Placeholder so the hidden node has a sane position; the real
-     * view-centered placement happens on first map, when
-     * the client size is known. */
+     * one-shot placement happens on first map, when the client size
+     * is known. */
     {
         int out_w = server->output_width > 0 ? server->output_width : 1920;
         int out_h = server->output_height > 0 ? server->output_height : 1080;
@@ -2436,8 +3136,9 @@ static void xdg_popup_destroy(struct wl_listener *listener, void *data) {
 }
 
 static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
+    struct canvas_server *server =
+        wl_container_of(listener, server, new_xdg_popup);
     struct wlr_xdg_popup *xdg_popup = data;
-    (void)listener;
     struct canvas_popup *popup = calloc(1, sizeof(*popup));
     if (!popup) {
         return;
@@ -2447,7 +3148,38 @@ static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
         wlr_xdg_surface_try_from_wlr_surface(xdg_popup->parent);
     assert(parent != NULL);
     struct wlr_scene_tree *parent_tree = parent->data;
-    xdg_popup->base->data = wlr_scene_xdg_surface_create(parent_tree, xdg_popup->base);
+    struct wlr_scene_tree *popup_tree =
+        wlr_scene_xdg_surface_create(parent_tree, xdg_popup->base);
+    xdg_popup->base->data = popup_tree;
+    if (popup_tree) {
+        wlr_scene_node_raise_to_top(&popup_tree->node);
+    }
+    /* Raise the owning window above its neighbours so its popup draws over
+     * adjacent windows instead of being buried under whichever window was
+     * focused last. Scene order only: keyboard focus is left alone. */
+    struct wlr_surface *ancestor_surface = xdg_popup->parent;
+    for (int depth = 0; ancestor_surface && depth < 32; depth++) {
+        struct wlr_xdg_toplevel *xt =
+            wlr_xdg_toplevel_try_from_wlr_surface(ancestor_surface);
+        if (xt) {
+            struct canvas_toplevel *t;
+            wl_list_for_each(t, &server->toplevels, link) {
+                if (t->xdg_toplevel == xt) {
+                    wlr_scene_node_raise_to_top(&t->scene_tree->node);
+                    wl_list_remove(&t->link);
+                    wl_list_insert(&server->toplevels, &t->link);
+                    break;
+                }
+            }
+            break;
+        }
+        struct wlr_xdg_popup *parent_popup =
+            wlr_xdg_popup_try_from_wlr_surface(ancestor_surface);
+        if (!parent_popup) {
+            break;
+        }
+        ancestor_surface = parent_popup->parent;
+    }
     popup->commit.notify = xdg_popup_commit;
     wl_signal_add(&xdg_popup->base->surface->events.commit, &popup->commit);
     popup->destroy.notify = xdg_popup_destroy;
@@ -2643,7 +3375,6 @@ static void server_reload_config(struct canvas_server *server) {
             (old_theme && new_theme && strcmp(old_theme, new_theme) != 0)) {
         cursor_changed = true;
     }
-
     config_free_contents(&server->config);
     server->config = fresh;
 
@@ -2665,6 +3396,8 @@ static void server_reload_config(struct canvas_server *server) {
     wl_list_for_each(t, &server->toplevels, link) {
         toplevel_update_borders(t, t == server->focused_toplevel);
     }
+    // No retile on reload: new gaps/draw settings apply to future
+    // placements and strokes; placed windows stay exactly where they are.
     wlr_log(WLR_INFO, "reload: applied %s", server->config_path);
     printf("canvas-wl: reloaded %s\n", server->config_path);
 }
@@ -2812,8 +3545,8 @@ int main(int argc, char *argv[]) {
             size_memory_load(&server);
         }
     }
-    server.output_width = 1920;
-    server.output_height = 1080;
+    server.output_width = 0;
+    server.output_height = 0;
     server.wl_display = wl_display_create();
     server.backend = wlr_backend_autocreate(
         wl_display_get_event_loop(server.wl_display), NULL);
@@ -2880,6 +3613,8 @@ int main(int argc, char *argv[]) {
         wlr_scene_tree_create(&server.scene->tree);
     server.layers[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY] =
         wlr_scene_tree_create(&server.scene->tree);
+    // Draw-a-line stroke overlay: created last so strokes sit on top.
+    server.draw_tree = wlr_scene_tree_create(&server.scene->tree);
 
     wl_list_init(&server.toplevels);
     server.xdg_shell = wlr_xdg_shell_create(server.wl_display, 3);
@@ -3008,6 +3743,7 @@ int main(int argc, char *argv[]) {
     wlr_backend_destroy(server.backend);
     wl_display_destroy(server.wl_display);
     animation_free_snapshot(&server);
+    // draw_edges rects died with the scene; nothing extra to free.
     free(window_usage_history);
     free(focus_cycle_snapshot);
     config_free_contents(&server.config);

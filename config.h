@@ -25,6 +25,11 @@
 #define ControlMask WLR_MODIFIER_CTRL
 #endif
 
+/* No layout modes: windows live on the infinite canvas. Each new window
+ * is positioned once when it first maps (next tile slot, size untouched),
+ * and action_tile_once re-positions all current windows once. Nothing is
+ * ever re-tiled automatically afterwards. */
+
 /* Dynamic keybinding table types. */
 typedef enum {
     action_run_command,          /* fork + run command_to_run via /bin/sh */
@@ -32,7 +37,9 @@ typedef enum {
     action_quit_window_manager,  /* exit the compositor */
     action_focus_next_window,    /* smoothly pan camera to next window */
     action_focus_previous_window,/* smoothly pan camera to previous window */
-    action_reload_config         /* re-read the TOML file at runtime */
+    action_reload_config,        /* re-read the TOML file at runtime */
+    action_tile_once             /* position all windows in tile slots once
+                                  * (positions only; sizes are kept) */
 } KeyActionType;
 
 typedef struct {
@@ -95,6 +102,10 @@ typedef struct {
     int window_focus_animation_frames_per_second; /* parsed, currently unused */
     int window_focus_animation_interruption_mode; /* 0 ignore / 1 coalesce / 2 retarget */
 
+    /* [layout] (one-shot tile placement; there is no layout mode) */
+    int tile_gaps;                  /* px between placed windows / screen edges */
+    int tile_respect_exclusive_zones; /* placements avoid waybar/panel zones */
+
     /* [input] */
     unsigned int main_modifier;
     unsigned int resize_modifier;
@@ -102,6 +113,15 @@ typedef struct {
     unsigned int mouse_button_move;
     unsigned int mouse_button_camera;
     unsigned int mouse_button_resize;
+    unsigned int mouse_button_draw; /* main_mod + this drag = draw a line,
+                                       release spawns [draw] command there */
+
+    /* [draw] Plan-9-style chord: draw a line, release, terminal appears. */
+    int draw_enabled;               /* 0 = feature off */
+    char *draw_command;             /* owned; spawned on draw release */
+    unsigned long draw_color;       /* line color 0xRRGGBB */
+    int draw_thickness;             /* line thickness in px */
+    int draw_min_length;            /* bbox w/h (px) needed to count as a line */
 
     /* [cursor] */
     char *cursor_theme_name; /* owned, NULL = default Xcursor theme */

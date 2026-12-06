@@ -25,6 +25,26 @@ anim_fps = 60
 # 2 = every press retargets the running animation.
 interruption_mode = 1
 
+[layout]
+# There is NO layout/tiling mode. Windows live on the infinite canvas and
+# keep their own size, always. A window is positioned (never resized)
+# exactly ONCE when it first maps: at the edge-adjacent spot that keeps
+# the total footprint (width*height) smallest without moving the others.
+# The tile_once action (default Mod4+t) re-positions all current windows
+# once into the most compact rectangle found (column count chosen to
+# minimize bounding-box area, layouts fitting the view first).
+# Nothing is ever re-arranged automatically afterwards: opening/closing/
+# resizing windows, bars appearing, outputs changing and config reloads
+# all leave placed windows exactly where they are.
+# (The old mode/master_ratio/snap_animation_ms keys are ignored.)
+# Pixels between placed windows and around the screen edge.
+gaps = 8
+# One-shot placements stay out of the way of panels/bars (waybar,
+# swaybar, ...) that reserve an exclusive zone. Launchers
+# (rofi/wofi/fuzzel/...) are exempt: they float over everything and
+# never shrink the placement area.
+respect_exclusive_zones = true
+
 [input]
 # Modifiers: Shift, Ctrl/Control, Alt/Mod1, Super/Logo/Mod4/Windows,
 # combined with + or |, e.g. "Mod4+Shift". Or a raw integer.
@@ -38,11 +58,31 @@ btn_focus = "BTN_LEFT"
 btn_move = "BTN_LEFT"
 btn_camera = "BTN_RIGHT"
 btn_resize = "BTN_RIGHT"
+# Plan-9-style chord: hold main_mod and drag with this button to draw a
+# line; releasing spawns the [draw] command where you drew. See [draw].
+btn_draw = "BTN_MIDDLE"
 
 [cursor]
 # Empty theme = default Xcursor theme.
 theme = ""
 size = 24
+
+[draw]
+# Plan-9-like fun: hold main_mod (default Mod4) and drag btn_draw
+# (default middle button/tap) anywhere to draw a line. While you drag,
+# the predicted rectangle is shown (the box the new window will occupy).
+# On release, if you actually drew something, `command` spawns there:
+# positioned at the line's top-left, sized from the line's bounding box
+# on any axis it travelled at least min_length on (a flat horizontal
+# line gives a normal-height terminal at the line's left end). Letting
+# go of main_mod cancels the draw.
+enabled = true
+command = "alacritty"
+color = 0xFF5500
+thickness = 3
+# Minimum bounding-box extent (px) on an axis for the drag to count as a
+# line there (and for that axis to size the spawned window).
+min_length = 40
 
 [touchpad]
 # Continuous action while a swipe is in progress: camera = pan the
@@ -61,7 +101,7 @@ pinch_threshold = 0.1
 # direction = left | right | up | down (swipe, or pinch pan)
 #           | in | out (pinch zoom together/apart),
 # mod is optional (default: no modifier). Same actions as keybinds:
-# spawn | close | quit | focus_next | focus_prev | reload.
+# spawn | close | quit | focus_next | focus_prev | reload | tile_once.
 [[gesture]]
 gesture = "swipe"
 fingers = 3
@@ -89,7 +129,9 @@ action = "focus_prev"
 
 # keybinds: mod = modifier combo, key = xkb keysym name
 # (e.g. Return, q, d, Tab, E, F1, space), action = spawn | close |
-# quit | focus_next | focus_prev | reload. cmd only used by spawn.
+# quit | focus_next | focus_prev | reload | tile_once.
+# tile_once positions all current windows into tile slots once,
+# keeping every window's size. cmd only used by spawn.
 # mod may be omitted, "", or "none" for a bare key with no modifier.
 # Validate with: canvas validate [-c path]
 [[keybind]]
@@ -108,6 +150,11 @@ cmd = "fuzzel"
 mod = "Mod4"
 key = "q"
 action = "close"
+
+[[keybind]]
+mod = "Mod4"
+key = "t"
+action = "tile_once"
 
 [[keybind]]
 mod = "Mod4"

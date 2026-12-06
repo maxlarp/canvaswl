@@ -44,12 +44,22 @@ void config_init_defaults(canvas_config *cfg) {
     cfg->window_focus_animation_frames_per_second = 60;
     cfg->window_focus_animation_interruption_mode = 1;
 
+    cfg->tile_gaps = 8;
+    cfg->tile_respect_exclusive_zones = 1;
+
     cfg->main_modifier = Mod4Mask;
     cfg->resize_modifier = Mod1Mask;
     cfg->mouse_button_focus = BTN_LEFT;
     cfg->mouse_button_move = BTN_LEFT;
     cfg->mouse_button_camera = BTN_RIGHT;
     cfg->mouse_button_resize = BTN_RIGHT;
+    cfg->mouse_button_draw = BTN_MIDDLE;
+
+    cfg->draw_enabled = 1;
+    cfg->draw_command = strdup("alacritty");
+    cfg->draw_color = 0xFF5500;
+    cfg->draw_thickness = 3;
+    cfg->draw_min_length = 40;
 
     cfg->cursor_theme_name = NULL;
     cfg->cursor_size = 24;
@@ -62,7 +72,7 @@ void config_init_defaults(canvas_config *cfg) {
     cfg->gesturebindings = NULL;
     cfg->gesturebinding_count = 0;
 
-    cfg->keybinding_count = 6;
+    cfg->keybinding_count = 7;
     cfg->keybindings = calloc(cfg->keybinding_count, sizeof(KeyBinding));
     if (cfg->keybindings) {
         cfg->keybindings[0] = (KeyBinding){ Mod4Mask, XKB_KEY_Return, action_run_command, NULL };
@@ -71,6 +81,7 @@ void config_init_defaults(canvas_config *cfg) {
         cfg->keybindings[3] = (KeyBinding){ Mod4Mask, XKB_KEY_Tab, action_focus_next_window, NULL };
         cfg->keybindings[4] = (KeyBinding){ Mod4Mask | ShiftMask, XKB_KEY_Tab, action_focus_previous_window, NULL };
         cfg->keybindings[5] = (KeyBinding){ Mod4Mask | ShiftMask, XKB_KEY_E, action_quit_window_manager, NULL };
+        cfg->keybindings[6] = (KeyBinding){ Mod4Mask, XKB_KEY_T, action_tile_once, NULL };
         /* strdup can fail; NULL cmd is handled gracefully at runtime. */
         cfg->keybindings[0].command_to_run = strdup("alacritty");
         cfg->keybindings[1].command_to_run = strdup("fuzzel");
@@ -114,6 +125,8 @@ void config_free_contents(canvas_config *cfg) {
     }
     free(cfg->cursor_theme_name);
     cfg->cursor_theme_name = NULL;
+    free(cfg->draw_command);
+    cfg->draw_command = NULL;
     if (cfg->gesturebindings) {
         for (unsigned int i = 0; i < cfg->gesturebinding_count; i++) {
             free(cfg->gesturebindings[i].command_to_run);
@@ -345,6 +358,15 @@ int config_parse_action(const char *s, KeyActionType *out) {
     } else if (!strcmp(t, "reload") || !strcmp(t, "reload_config") ||
             !strcmp(t, "action_reload_config") || !strcmp(t, "refresh")) {
         a = action_reload_config;
+    } else if (!strcmp(t, "tile_once") || !strcmp(t, "tile") ||
+            !strcmp(t, "arrange") || !strcmp(t, "tile_all") ||
+            !strcmp(t, "retile_once") || !strcmp(t, "action_tile_once") ||
+            /* legacy names from the removed tiling mode: they now mean the
+             * one-shot placement, there is no mode to toggle into. */
+            !strcmp(t, "toggle_tiling") || !strcmp(t, "toggle_tile") ||
+            !strcmp(t, "tiling") || !strcmp(t, "set_tiling") ||
+            !strcmp(t, "action_toggle_tiling") || !strcmp(t, "action_set_tiling")) {
+        a = action_tile_once;
     } else {
         free(t);
         return -1;
@@ -792,6 +814,39 @@ int config_load(const char *path, canvas_config *cfg, char *errbuf,
         }
     }
 
+    t = toml_table_in(root, "layout");
+    if (t) {
+        /* There is no layout mode anymore: windows keep their size and are
+         * positioned once (on map, or by tile_once). Old keys from the
+         * tiling-mode era are accepted and ignored so existing files keep
+         * loading. */
+        static const char *const deprecated[] = {
+            "mode", "master_ratio", "snap_animation_ms",
+        };
+        for (size_t di = 0; di < sizeof(deprecated) / sizeof(deprecated[0]); di++) {
+            if (key_present(t, deprecated[di])) {
+                fprintf(stderr, "canvas-wl: [layout] %s is deprecated and ignored (no tiling mode anymore)\n",
+                    deprecated[di]);
+            }
+        }
+        if (get_int(t, "gaps", &iv) == 0) {
+            if (iv < 0) {
+                fprintf(stderr, "canvas-wl: [layout] gaps < 0, keeping default\n");
+            } else {
+                cfg->tile_gaps = (int)iv;
+            }
+        } else if (key_present(t, "gaps")) {
+            char vs[128] = {0};
+            diag_value_suffix(t, "gaps", vs, sizeof(vs));
+            fprintf(stderr, "canvas-wl: [layout] gaps: expected integer >= 0%s, keeping default\n", vs);
+        }
+        if (get_bool(t, "respect_exclusive_zones", &bv) == 0) {
+            cfg->tile_respect_exclusive_zones = bv;
+        } else if (key_present(t, "respect_exclusive_zones")) {
+            fprintf(stderr, "canvas-wl: [layout] respect_exclusive_zones: expected bool, keeping default\n");
+        }
+    }
+
     t = toml_table_in(root, "input");
     if (t) {
         if (get_mods(t, "main_mod", &mv) == 0) {
@@ -835,6 +890,13 @@ int config_load(const char *path, canvas_config *cfg, char *errbuf,
             char vs[128] = {0};
             diag_value_suffix(t, "btn_resize", vs, sizeof(vs));
             fprintf(stderr, "canvas-wl: [input] btn_resize: unknown mouse button%s, keeping default\n", vs);
+        }
+        if (get_button(t, "btn_draw", &mv) == 0) {
+            cfg->mouse_button_draw = mv;
+        } else if (key_present(t, "btn_draw")) {
+            char vs[128] = {0};
+            diag_value_suffix(t, "btn_draw", vs, sizeof(vs));
+            fprintf(stderr, "canvas-wl: [input] btn_draw: unknown mouse button%s, keeping default\n", vs);
         }
     }
 
@@ -899,6 +961,52 @@ int config_load(const char *path, canvas_config *cfg, char *errbuf,
             }
         } else if (key_present(t, "size")) {
             fprintf(stderr, "canvas-wl: [cursor] size: expected integer > 0, keeping default\n");
+        }
+    }
+
+    t = toml_table_in(root, "draw");
+    if (t) {
+        if (get_bool(t, "enabled", &bv) == 0) {
+            cfg->draw_enabled = bv;
+        } else if (key_present(t, "enabled")) {
+            fprintf(stderr, "canvas-wl: [draw] enabled: expected bool, keeping default\n");
+        }
+        char *dcmd = NULL;
+        if (get_string(t, "command", &dcmd) == 0) {
+            if (dcmd[0]) {
+                free(cfg->draw_command);
+                cfg->draw_command = dcmd;
+            } else {
+                fprintf(stderr, "canvas-wl: [draw] command is empty, keeping default\n");
+                free(dcmd);
+            }
+        } else if (key_present(t, "command")) {
+            fprintf(stderr, "canvas-wl: [draw] command: expected string, keeping default\n");
+        }
+        if (get_color(t, "color", &cv) == 0) {
+            cfg->draw_color = cv;
+        } else if (key_present(t, "color")) {
+            char vs[128] = {0};
+            diag_value_suffix(t, "color", vs, sizeof(vs));
+            fprintf(stderr, "canvas-wl: [draw] color: bad color%s, keeping default\n", vs);
+        }
+        if (get_int(t, "thickness", &iv) == 0) {
+            if (iv < 1) {
+                fprintf(stderr, "canvas-wl: [draw] thickness must be >= 1, keeping default\n");
+            } else {
+                cfg->draw_thickness = (int)iv;
+            }
+        } else if (key_present(t, "thickness")) {
+            fprintf(stderr, "canvas-wl: [draw] thickness: expected integer >= 1, keeping default\n");
+        }
+        if (get_int(t, "min_length", &iv) == 0) {
+            if (iv < 0) {
+                fprintf(stderr, "canvas-wl: [draw] min_length < 0, keeping default\n");
+            } else {
+                cfg->draw_min_length = (int)iv;
+            }
+        } else if (key_present(t, "min_length")) {
+            fprintf(stderr, "canvas-wl: [draw] min_length: expected integer >= 0, keeping default\n");
         }
     }
 
@@ -1241,9 +1349,10 @@ int config_validate(const char *path, char *report, size_t reportsz) {
                 continue;
             }
             if (strcmp(k, "window") && strcmp(k, "focus") &&
-                    strcmp(k, "input") && strcmp(k, "cursor") &&
-                    strcmp(k, "touchpad") && strcmp(k, "startup") &&
-                    strcmp(k, "keybind") && strcmp(k, "gesture")) {
+                    strcmp(k, "layout") && strcmp(k, "input") &&
+                    strcmp(k, "cursor") && strcmp(k, "touchpad") &&
+                    strcmp(k, "startup") && strcmp(k, "keybind") &&
+                    strcmp(k, "gesture") && strcmp(k, "draw")) {
                 diag_add(&d, "  [root]: unknown table/array '%s'\n", k);
             }
         }
@@ -1349,10 +1458,31 @@ int config_validate(const char *path, char *report, size_t reportsz) {
         }
     }
 
+    t = toml_table_in(root, "layout");
+    if (t) {
+        /* mode/master_ratio/snap_animation_ms are known-but-deprecated:
+         * there is no tiling mode anymore, the loader ignores them. */
+        static const char *const known[] = { "mode", "gaps", "master_ratio",
+            "snap_animation_ms", "respect_exclusive_zones" };
+        validate_unknown_keys(t, "[layout]", known,
+            sizeof(known) / sizeof(known[0]), path, &d);
+        if (key_present(t, "gaps")) {
+            if (get_int(t, "gaps", &iv) != 0 || iv < 0) {
+                diag_value_suffix(t, "gaps", vs, sizeof(vs));
+                diag_add(&d, "  [layout] gaps: expected integer >= 0%s\n", vs);
+            }
+        }
+        if (key_present(t, "respect_exclusive_zones")) {
+            if (get_bool(t, "respect_exclusive_zones", &bv) != 0) {
+                diag_add(&d, "  [layout] respect_exclusive_zones: expected bool (true/false)\n");
+            }
+        }
+    }
+
     t = toml_table_in(root, "input");
     if (t) {
         static const char *const known[] = { "main_mod", "resize_mod",
-            "btn_focus", "btn_move", "btn_camera", "btn_resize" };
+            "btn_focus", "btn_move", "btn_camera", "btn_resize", "btn_draw" };
         validate_unknown_keys(t, "[input]", known,
             sizeof(known) / sizeof(known[0]), path, &d);
         if (key_present(t, "main_mod")) {
@@ -1368,7 +1498,7 @@ int config_validate(const char *path, char *report, size_t reportsz) {
             }
         }
         const char *btns[] = { "btn_focus", "btn_move", "btn_camera",
-            "btn_resize" };
+            "btn_resize", "btn_draw" };
         for (size_t bi = 0; bi < sizeof(btns) / sizeof(btns[0]); bi++) {
             if (key_present(t, btns[bi])) {
                 if (get_button(t, btns[bi], &mv) != 0) {
@@ -1396,6 +1526,47 @@ int config_validate(const char *path, char *report, size_t reportsz) {
             if (get_int(t, "size", &iv) != 0 || iv <= 0) {
                 diag_value_suffix(t, "size", vs, sizeof(vs));
                 diag_add(&d, "  [cursor] size: expected integer > 0%s\n", vs);
+            }
+        }
+    }
+
+    t = toml_table_in(root, "draw");
+    if (t) {
+        static const char *const known[] = { "enabled", "command", "color",
+            "thickness", "min_length" };
+        validate_unknown_keys(t, "[draw]", known,
+            sizeof(known) / sizeof(known[0]), path, &d);
+        if (key_present(t, "enabled")) {
+            if (get_bool(t, "enabled", &bv) != 0) {
+                diag_add(&d, "  [draw] enabled: expected bool (true/false)\n");
+            }
+        }
+        if (key_present(t, "command")) {
+            if (get_string(t, "command", &sv) != 0) {
+                diag_add(&d, "  [draw] command: expected string (e.g. \"alacritty\")\n");
+            } else if (!sv[0]) {
+                diag_add(&d, "  [draw] command: empty string\n");
+                free(sv);
+            } else {
+                free(sv);
+            }
+        }
+        if (key_present(t, "color")) {
+            if (get_color(t, "color", &cv) != 0) {
+                diag_value_suffix(t, "color", vs, sizeof(vs));
+                diag_add(&d, "  [draw] color: bad color%s (want 0xRRGGBB or \"#rrggbb\")\n", vs);
+            }
+        }
+        if (key_present(t, "thickness")) {
+            if (get_int(t, "thickness", &iv) != 0 || iv < 1) {
+                diag_value_suffix(t, "thickness", vs, sizeof(vs));
+                diag_add(&d, "  [draw] thickness: expected integer >= 1%s\n", vs);
+            }
+        }
+        if (key_present(t, "min_length")) {
+            if (get_int(t, "min_length", &iv) != 0 || iv < 0) {
+                diag_value_suffix(t, "min_length", vs, sizeof(vs));
+                diag_add(&d, "  [draw] min_length: expected integer >= 0%s\n", vs);
             }
         }
     }
@@ -1505,7 +1676,7 @@ int config_validate(const char *path, char *report, size_t reportsz) {
             char *as = NULL;
             if (get_string(e, "action", &as) == 0) {
                 if (config_parse_action(as, &at) != 0) {
-                    diag_add(&d, "  keybind #%d: unknown action \"%s\" (want spawn|close|quit|focus_next|focus_prev|reload)\n",
+                    diag_add(&d, "  keybind #%d: unknown action \"%s\" (want spawn|close|quit|focus_next|focus_prev|reload|tile_once)\n",
                         i, as);
                     ok_entry = 0;
                 } else {
@@ -1516,7 +1687,7 @@ int config_validate(const char *path, char *report, size_t reportsz) {
                 diag_add(&d, "  keybind #%d: bad action (want string like \"spawn\")\n", i);
                 ok_entry = 0;
             } else {
-                diag_add(&d, "  keybind #%d: missing action (want spawn|close|quit|focus_next|focus_prev|reload)\n", i);
+                diag_add(&d, "  keybind #%d: missing action (want spawn|close|quit|focus_next|focus_prev|reload|tile_once)\n", i);
                 ok_entry = 0;
             }
             if (have_action && at == action_run_command) {
@@ -1657,7 +1828,7 @@ int config_validate(const char *path, char *report, size_t reportsz) {
             char *as = NULL;
             if (get_string(e, "action", &as) == 0) {
                 if (config_parse_action(as, &at) != 0) {
-                    diag_add(&d, "  gesture #%d: unknown action \"%s\" (want spawn|close|quit|focus_next|focus_prev|reload)\n",
+                    diag_add(&d, "  gesture #%d: unknown action \"%s\" (want spawn|close|quit|focus_next|focus_prev|reload|tile_once)\n",
                         i, as);
                     ok_entry = 0;
                 } else {
@@ -1668,7 +1839,7 @@ int config_validate(const char *path, char *report, size_t reportsz) {
                 diag_add(&d, "  gesture #%d: bad action (want string like \"spawn\")\n", i);
                 ok_entry = 0;
             } else {
-                diag_add(&d, "  gesture #%d: missing action (want spawn|close|quit|focus_next|focus_prev|reload)\n", i);
+                diag_add(&d, "  gesture #%d: missing action (want spawn|close|quit|focus_next|focus_prev|reload|tile_once)\n", i);
                 ok_entry = 0;
             }
             if (have_action && at == action_run_command) {
